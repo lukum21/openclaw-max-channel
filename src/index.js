@@ -18,6 +18,14 @@ import { Bot } from "@maxhub/max-bot-api";
 const DEFAULT_ACCOUNT_ID = "default";
 
 /**
+ * Рефенс на channelRuntime, сохраняемый из startAccount.
+ * Вебхук-обработчик использует его, т.к. api.runtime?.channel
+ * может быть недоступен в контексте HTTP-роутера.
+ * @type {object|null}
+ */
+let _channelRuntimeRef = null;
+
+/**
  * Нормализует идентификатор аккаунта: пустая строка или нестрока заменяются на "default".
  * @param {string | null | undefined} id - Исходный идентификатор аккаунта
  * @returns {string} Нормализованный идентификатор (не пустая строка)
@@ -1135,41 +1143,43 @@ export default function register(api) {
           );
         }
 
-        log?.info?.(`[Max] Starting (official @maxhub/max-bot-api) for account ${accountId}`);
+        log?.info?.(`[Max] Starting (webhook mode, @maxhub/max-bot-api) for account ${accountId}`);
 
+        // Сохраняем channelRuntime для использования в вебхук-обработчике
+        _channelRuntimeRef = channelRuntime;
+        log?.info?.(`[Max] channelRuntime saved, ref=${!!_channelRuntimeRef}`);
+
+        // Long polling отключён — Max.ru deprecated getUpdates/longpolling.
+        // Обновления приходят через webhook HTTP-маршрут (/plugins/max/webhook).
+        // Bot-объект нужен только для outbound-отправки сообщений.
         const bot = new Bot(token);
 
         bot.catch((err, botCtx) => {
           log?.warn?.(`[Max] Bot error: ${err.message}`);
         });
 
-        const makeSendTextOnly = (chatKind) => (num, t) => {
-          if (chatKind === "group") return bot.api.sendMessageToChat(num, t ?? "");
-          return bot.api.sendMessageToUser(num, t ?? "");
-        };
-        const sendToMax = async (toId, text, opts) => {
-          await sendToMaxImpl(toId, text, opts, makeSendTextOnly(opts?.chatKind ?? "direct"));
-        };
-        const sendAction = (chatId, action) => bot.api.sendAction(chatId, action);
+        log?.info?.(`[Max] Long polling skipped (webhook active). Bot ready for outbound.`);
+        log?.info?.(`[Max] abortSignal=${!!abortSignal}, aborted=${abortSignal?.aborted}`);
 
-        bot.on("message_created", async (botCtx) => {
-          log?.info?.(`[Max] Received message`);
-          await processMaxUpdate(botCtx.update, {
-            cfg,
-            accountId,
-            api: bot.api,
-            channelRuntime,
-            log,
-            sendToMax,
-            sendAction,
+        // Держим канал активным через setInterval — startAccount не должен завершаться,
+        // иначе OpenClaw считает канал "exited" и пытается перезапустить.
+        // Promise resolve'ится только когда abortSignal срабатывает.
+        if (abortSignal && !abortSignal.aborted) {
+          await new Promise((resolve) => {
+            const timer = setInterval(() => {
+              log?.debug?.(`[Max] webhook heartbeat`);
+            }, 60000);
+            const stop = () => { clearInterval(timer); log?.info?.(`[Max] abortSignal fired.`); resolve(); };
+            abortSignal.addEventListener('abort', stop, { once: true });
           });
-        });
-
-        if (abortSignal) {
-          abortSignal.addEventListener("abort", () => bot.stop(), { once: true });
+        } else {
+          // abortSignal is already aborted or missing — это значит что канал сразу
+          // "умер" со стороны OpenClaw. Держим навечно.
+          log?.warn?.(`[Max] No abortSignal, keeping channel alive indefinitely`);
+          await new Promise(() => {});
         }
 
-        await bot.start();
+        log?.info?.(`[Max] Channel shutting down.`);
       },
     },
   };
@@ -1204,6 +1214,17 @@ export default function register(api) {
         return;
       }
       const body = Buffer.concat(chunks).toString("utf-8");
+      
+      // DEBUG: записываем сырой body webhook в файл для анализа формата
+      try {
+        const fs = await import("fs");
+        const debugPath = `/tmp/openclaw/max-webhook-debug-${Date.now()}.json`;
+        fs.writeFileSync(debugPath, body);
+        api.logger.info(`[Max] Webhook raw body saved to ${debugPath}`);
+      } catch(fse) {
+        // ignore
+      }
+      
       let data;
       try {
         data = JSON.parse(body);
@@ -1220,7 +1241,15 @@ export default function register(api) {
       const cfg = api.config;
       const accountId = defaultAccountId(cfg);
       const account = resolveAccount(cfg, accountId);
-      const channelRuntime = api.runtime?.channel;
+      const channelRuntime = _channelRuntimeRef ?? api.runtime?.channel;
+
+      if (channelRuntime) {
+        api.logger.info(`[Max] Webhook will process via channelRuntime (ref=${!!_channelRuntimeRef}, api.runtime=${!!api.runtime?.channel})`);
+      }
+
+      if (!account?.token) {
+        api.logger.warn(`[Max] Webhook: no account token (accountId=${accountId}, account=${JSON.stringify({accountId: account?.accountId, hasToken: !!account?.token})})`);
+      }
 
       if (account?.token && channelRuntime) {
         const bot = new Bot(account.token);
